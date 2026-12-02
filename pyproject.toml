@@ -12,5 +12,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "ipykernel>=7.4.0",
+    "pandas>=3.1.2",
     "ziglang>=0.15",
 ]

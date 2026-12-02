@@ -13,3 +13,6 @@ validator/*.pdb
 validator/*.ilk
 validator/*.lib
 validator/*.obj
+
+# Augmented instances written by demo.ipynb
+augmented/

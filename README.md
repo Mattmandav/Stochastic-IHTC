@@ -26,6 +26,21 @@ cd validator
 g++ -O2 -std=c++17 -o IHTP_Validator IHTP_Validator.cc
 ```
 
+## Demonstration notebook
+
+`demo.ipynb` walks through the code: it solves every instance, checks each
+solution with the validator (called through the `os` module), augments the
+surgery times with a fixed seed, exports the augmented instances to
+`augmented/<instance>_augmented.json`, shows how they differ from the
+originals, and solves and validates the augmented instances. Open it with the
+project's environment, e.g.
+
+```bash
+uv run --with jupyter jupyter lab demo.ipynb
+```
+
+or select the project's `.venv` as the kernel in VS Code.
+
 ## Stochastic augmentation
 
 `src/augmentations.py` turns a deterministic instance into a random scenario.
