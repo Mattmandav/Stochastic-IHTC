@@ -44,21 +44,51 @@ def relative_overload_tolerances(instance, rho_surgeon=0.0, rho_theater=0.0):
     return surgeon, theater
 
 
-def _priced(overload, price, resource):
-    """Sum of price[k] * overload[k], or 0 if `price` is None.
+def overloaded_pairs(instance, solution):
+    """Surgeon and theatre days on which `solution` exceeds the capacity of `instance`.
 
-    `price` must give a non-negative price for every (resource id, day), since a
-    missing price would silently make that overload free.
+    The loads are recomputed from the solution's admission days and theatres with
+    the surgery durations of `instance`, so a solution built for one instance (e.g.
+    an augmented one) can be checked against another (e.g. the original). Returns
+    (surgeon_overtime, theater_overtime): dicts mapping (surgeon id, day) and
+    (theatre id, day) to the overtime in minutes, for the overloaded pairs only.
+    These are the H3 and H4 violations the validator reports as SurgeonOvertime
+    and OperatingTheaterOvertime.
+    """
+    patients = {p["id"]: p for p in instance["patients"]}
+    surgeon_time, theater_time = {}, {}
+    for entry in solution["patients"]:
+        if entry["admission_day"] == "none":
+            continue
+        p, d = patients[entry["id"]], entry["admission_day"]
+        key_s, key_t = (p["surgeon_id"], d), (entry["operating_theater"], d)
+        surgeon_time[key_s] = surgeon_time.get(key_s, 0) + p["surgery_duration"]
+        theater_time[key_t] = theater_time.get(key_t, 0) + p["surgery_duration"]
+
+    max_surgery_time = {u["id"]: u["max_surgery_time"] for u in instance["surgeons"]}
+    availability = {t["id"]: t["availability"] for t in instance["operating_theaters"]}
+    surgeon = {(u, d): t - max_surgery_time[u][d] for (u, d), t in surgeon_time.items() if t > max_surgery_time[u][d]}
+    theater = {(t, d): x - availability[t][d] for (t, d), x in theater_time.items() if x > availability[t][d]}
+    return surgeon, theater
+
+
+def _priced(overload, price, resource):
+    """Sum of price[k] * overload[k] over the (resource id, day) pairs in `price`.
+
+    Pairs missing from `price` (or all pairs, if `price` is None) are not priced:
+    `build_model` keeps their hard constraint instead. Prices must be non-negative
+    and every key must be a real (id, day) pair, so that a typo cannot silently
+    leave a pair unpriced.
     """
     if price is None:
         return gp.LinExpr()
-    missing = [k for k in overload if k not in price]
-    if missing:
-        raise ValueError(f"No {resource} overload price for {len(missing)} (id, day) pairs, e.g. {missing[:3]}")
-    negative = [k for k in overload if price[k] < 0]
+    unknown = [k for k in price if k not in overload]
+    if unknown:
+        raise ValueError(f"{resource} overload prices for unknown (id, day) pairs, e.g. {unknown[:3]}")
+    negative = [k for k in price if price[k] < 0]
     if negative:
         raise ValueError(f"Negative {resource} overload prices for {negative[:3]}")
-    return gp.quicksum(price[k] * overload[k] for k in overload)
+    return gp.quicksum(price[k] * overload[k] for k in price)
 
 
 def build_model(name, instance, surgeon_overload_tolerance=None, theater_overload_tolerance=None,
@@ -72,10 +102,12 @@ def build_model(name, instance, surgeon_overload_tolerance=None, theater_overloa
     `relative_overload_tolerances` for tolerances proportional to capacity.
 
     `surgeon_overload_price` and `theater_overload_price` are the prices lambda^s[u, d]
-    and lambda^ot[t, d] per minute of expected overload, in the same dict form. If a
-    price dict is given, that constraint (H3 or H4) is dropped and
-    lambda * (E[load - capacity] - kappa) is put in the objective instead. A price
-    dict must cover every (id, day); None keeps the constraint.
+    and lambda^ot[t, d] per minute of expected overload, in the same dict form. For
+    each (id, day) in a price dict, that H3 or H4 constraint is dropped and
+    lambda * (E[load - capacity] - kappa) is put in the objective instead. Pairs not
+    in the dict (or every pair, if it is None) keep the hard constraint, so a dict
+    covering every pair prices the whole of H3 or H4, and a dict covering a few
+    pairs prices only those (see `overloaded_pairs`).
 
     Variables (stored on the model for use when extracting the solution):
         admission[p, d]: 1 if patient p is admitted on day d
@@ -240,8 +272,10 @@ def build_model(name, instance, surgeon_overload_tolerance=None, theater_overloa
         (u, d): model._surgeon_time[u, d] - max_surgery_time[u][d] - kappa_s.get((u, d), 0)
         for u in surgeons for d in days
     }
-    if surgeon_overload_price is None:
-        model.addConstrs((surgeon_overload[k] <= 0 for k in surgeon_overload), name="H3_surgeon_time")
+    priced_s = surgeon_overload_price or {}
+    model.addConstrs(
+        (surgeon_overload[k] <= 0 for k in surgeon_overload if k not in priced_s), name="H3_surgeon_time"
+    )
 
     # H4 OT overtime: The duration of all surgeries allocated to an OT on a day must not exceed the OT’s maximum capacity.
     # Expected overload version, as for H3: theater_time <= availability + kappa^ot[t, d].
@@ -251,12 +285,15 @@ def build_model(name, instance, surgeon_overload_tolerance=None, theater_overloa
         (t, d): model._theater_time[t, d] - availability[t][d] - kappa_ot.get((t, d), 0)
         for t in theaters for d in days
     }
-    if theater_overload_price is None:
-        model.addConstrs((theater_overload[k] <= 0 for k in theater_overload), name="H4_theater_time")
+    priced_t = theater_overload_price or {}
+    model.addConstrs(
+        (theater_overload[k] <= 0 for k in theater_overload if k not in priced_t), name="H4_theater_time"
+    )
 
-    # Priced H3/H4: instead of bounding the expected overload, charge
-    # lambda * (E[load - capacity] - kappa) in the objective (signed, so unused
-    # capacity earns a credit). The penalty is kept separate in model._overload_penalty.
+    # Priced H3/H4: for the (id, day) pairs with a price, instead of bounding the
+    # expected overload, charge lambda * (E[load - capacity] - kappa) in the objective
+    # (signed, so unused capacity earns a credit). The penalty is kept separate in
+    # model._overload_penalty.
     model._overload_penalty = (
         _priced(surgeon_overload, surgeon_overload_price, "surgeon")
         + _priced(theater_overload, theater_overload_price, "theatre")
